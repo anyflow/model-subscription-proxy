@@ -89,7 +89,9 @@ func readEvents(body io.Reader, emit func([]byte) error) (json.RawMessage, error
 				return nil, errors.New("Responses API returned an error")
 			}
 		}
-		if emit != nil {
+		// Only forward validated events and SSE keepalive comments. An untyped
+		// HTML or JSON body must not start a successful stream.
+		if emit != nil && (data.Len() > 0 || bytes.HasPrefix(frame.Bytes(), []byte(":"))) {
 			if err := emit(frame.Bytes()); err != nil {
 				return nil, err
 			}

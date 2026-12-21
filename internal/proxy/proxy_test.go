@@ -103,6 +103,45 @@ func TestResponsesToolRoundTrip(t *testing.T) {
 	}
 }
 
+func TestResponsesMissingContentType(t *testing.T) {
+	for _, tc := range []struct {
+		name, contentType, body string
+		wantStatus              int
+	}{
+		{"valid events", "", terminalEvent, http.StatusOK},
+		{"invalid body", "", "<html>error</html>\n\n", http.StatusBadGateway},
+		{"malformed event", "", "data: invalid\n\n", http.StatusBadGateway},
+		{"explicit wrong type", "application/json", terminalEvent, http.StatusBadGateway},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := fixture(t, func(w http.ResponseWriter, _ *http.Request) {
+				// Suppress net/http's automatic Content-Type detection.
+				w.Header()["Content-Type"] = nil
+				if tc.contentType != "" {
+					w.Header().Set("Content-Type", tc.contentType)
+				}
+				_, _ = io.WriteString(w, tc.body)
+			})
+			for _, stream := range []bool{false, true} {
+				req := fmt.Sprintf(`{"model":"example","input":"hello","stream":%t}`, stream)
+				w := invoke(p.handler(), "/v1/responses", req)
+				if w.Code != tc.wantStatus {
+					t.Fatalf("stream=%t: got status %d, want %d", stream, w.Code, tc.wantStatus)
+				}
+				if tc.wantStatus == http.StatusOK {
+					want := responseObject
+					if stream {
+						want = terminalEvent
+					}
+					if w.Body.String() != want {
+						t.Fatalf("stream=%t: unexpected response %q", stream, w.Body.String())
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestResponsesRejectUnsupportedFieldsAndTools(t *testing.T) {
 	p := fixture(t, func(w http.ResponseWriter, _ *http.Request) {
 		t.Error("an unsupported request reached upstream")

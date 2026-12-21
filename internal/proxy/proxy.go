@@ -91,7 +91,9 @@ func (p *proxy) responses(w http.ResponseWriter, r *http.Request) {
 		writeUpstreamError(w, response)
 		return
 	}
-	if contentType(response) != "text/event-stream" {
+	// Some ChatGPT plan responses omit Content-Type. Validate their SSE frames
+	// with the same parser used for explicitly typed streams.
+	if response.Header.Get("Content-Type") != "" && contentType(response) != "text/event-stream" {
 		writeError(w, http.StatusBadGateway, "upstream_error", "ChatGPT did not return a Responses event stream")
 		return
 	}
