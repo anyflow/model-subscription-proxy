@@ -1,0 +1,5 @@
+.git
+dist
+model-subscription-proxy
+**/credentials.json
+**/*.credentials.json
