@@ -27,20 +27,33 @@ func main() {
 }
 
 func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
-	if len(args) == 0 {
-		return serve(ctx)
+	switch provider := os.Getenv("PROXY_PROVIDER"); provider {
+	case "", "openai":
+		stateFile := os.Getenv("OPENAI_STATE_FILE")
+		if len(args) != 0 {
+			return openAICommand(ctx, stateFile, args, stdin, stdout, stderr)
+		}
+		if stateFile == "" {
+			return errors.New("OPENAI_STATE_FILE is required")
+		}
+		store := siwc.NewStore(stateFile)
+		return serve(ctx, proxy.NewOpenAI(store.AccessToken, store.RejectToken))
+	default:
+		return fmt.Errorf("unsupported PROXY_PROVIDER %q", provider)
 	}
+}
+
+func openAICommand(ctx context.Context, stateFile string, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	command, args := args[0], args[1:]
 	if command != "login" && command != "import" && command != "host-id" {
 		return errors.New("usage: model-subscription-proxy [login|import|host-id] [--state <file>] [--host-id <id>]")
 	}
-	stateFile := os.Getenv("PROXY_STATE_FILE")
 	if stateFile == "" {
 		configDir, err := os.UserConfigDir()
 		if err != nil {
 			return fmt.Errorf("find user configuration directory: %w", err)
 		}
-		stateFile = filepath.Join(configDir, "model-subscription-proxy", "credentials.json")
+		stateFile = filepath.Join(configDir, "model-subscription-proxy", "openai.credentials.json")
 	}
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	flags.SetOutput(stderr)
@@ -73,13 +86,8 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	}
 }
 
-func serve(ctx context.Context) error {
-	state := os.Getenv("PROXY_STATE_FILE")
-	if state == "" {
-		return errors.New("PROXY_STATE_FILE is required")
-	}
-	store := siwc.NewStore(state)
-	handler, err := proxy.New(store.AccessToken, os.Getenv("EMBEDDINGS_URL"), store.RejectToken)
+func serve(ctx context.Context, responses http.Handler) error {
+	handler, err := proxy.New(responses, os.Getenv("EMBEDDINGS_URL"))
 	if err != nil {
 		return err
 	}

@@ -18,20 +18,14 @@ const (
 	maxBodyBytes = 32 << 20
 )
 
-type proxy struct {
-	client        *http.Client
-	responsesURL  string
-	embeddingsURL string
-	accessToken   func(context.Context) (string, error)
-	rejectToken   func(context.Context, string) error
+var upstreamClient = &http.Client{
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 }
 
-// New serves the two model operations using an OAuth access token supplied by
-// the sign-in store and the full URL of a local OpenAI-compatible embeddings endpoint.
-// The optional reject callback invalidates only the token used for a rejected request.
-func New(accessToken func(context.Context) (string, error), embeddingsURL string, rejectToken ...func(context.Context, string) error) (http.Handler, error) {
-	if accessToken == nil || len(rejectToken) > 1 {
-		return nil, errors.New("a token source and at most one rejection callback are required")
+// New routes inference to the configured provider and embeddings to the local server.
+func New(responses http.Handler, embeddingsURL string) (http.Handler, error) {
+	if responses == nil {
+		return nil, errors.New("a Responses handler is required")
 	}
 	endpoint, err := url.Parse(embeddingsURL)
 	if err != nil || (endpoint.Scheme != "http" && endpoint.Scheme != "https") ||
@@ -39,28 +33,26 @@ func New(accessToken func(context.Context) (string, error), embeddingsURL string
 		endpoint.Fragment != "" || endpoint.Path != "/v1/embeddings" {
 		return nil, errors.New("embeddings URL must be an absolute HTTP(S) URL ending in /v1/embeddings")
 	}
-	p := &proxy{
-		client: &http.Client{
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		},
-		responsesURL:  responsesURL,
-		embeddingsURL: endpoint.String(),
-		accessToken:   accessToken,
-	}
-	if len(rejectToken) == 1 {
-		p.rejectToken = rejectToken[0]
-	}
-	return p.handler(), nil
-}
-
-func (p *proxy) handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /v1/responses", p.responses)
-	mux.HandleFunc("POST /v1/embeddings", p.embeddings)
-	return mux
+	mux.Handle("POST /v1/responses", responses)
+	mux.HandleFunc("POST /v1/embeddings", func(w http.ResponseWriter, r *http.Request) {
+		embeddings(w, r, embeddingsURL)
+	})
+	return mux, nil
 }
 
-func (p *proxy) responses(w http.ResponseWriter, r *http.Request) {
+type openAI struct {
+	responsesURL string
+	accessToken  func(context.Context) (string, error)
+	rejectToken  func(context.Context, string) error
+}
+
+// NewOpenAI adapts Responses requests to ChatGPT plan inference.
+func NewOpenAI(accessToken func(context.Context) (string, error), rejectToken func(context.Context, string) error) http.Handler {
+	return &openAI{responsesURL: responsesURL, accessToken: accessToken, rejectToken: rejectToken}
+}
+
+func (p *openAI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	body, ok := readBody(w, r)
 	if !ok {
 		return
@@ -100,13 +92,13 @@ func (p *proxy) responses(w http.ResponseWriter, r *http.Request) {
 	serveEvents(w, response.Body, stream)
 }
 
-func (p *proxy) requestResponses(ctx context.Context, w http.ResponseWriter, body []byte) (*http.Response, string, bool) {
+func (p *openAI) requestResponses(ctx context.Context, w http.ResponseWriter, body []byte) (*http.Response, string, bool) {
 	token, err := p.accessToken(ctx)
 	if err != nil || token == "" || strings.HasPrefix(token, "sk-") || strings.ContainsAny(token, " \t\r\n") {
 		writeError(w, http.StatusServiceUnavailable, "authentication_error", "ChatGPT subscription authorization is unavailable")
 		return nil, "", false
 	}
-	response, err := p.post(ctx, p.responsesURL, "text/event-stream", token, body)
+	response, err := post(ctx, p.responsesURL, "text/event-stream", token, body)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "upstream_error", "ChatGPT request failed")
 		return nil, "", false
@@ -114,12 +106,12 @@ func (p *proxy) requestResponses(ctx context.Context, w http.ResponseWriter, bod
 	return response, token, true
 }
 
-func (p *proxy) embeddings(w http.ResponseWriter, r *http.Request) {
+func embeddings(w http.ResponseWriter, r *http.Request, endpoint string) {
 	body, ok := readBody(w, r)
 	if !ok {
 		return
 	}
-	response, err := p.post(r.Context(), p.embeddingsURL, "application/json", "", body)
+	response, err := post(r.Context(), endpoint, "application/json", "", body)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "upstream_error", "local embeddings request failed")
 		return
@@ -134,7 +126,7 @@ func (p *proxy) embeddings(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.Copy(w, response.Body)
 }
 
-func (p *proxy) post(ctx context.Context, endpoint, accept, token string, body []byte) (*http.Response, error) {
+func post(ctx context.Context, endpoint, accept, token string, body []byte) (*http.Response, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
@@ -144,7 +136,7 @@ func (p *proxy) post(ctx context.Context, endpoint, accept, token string, body [
 	if token != "" {
 		request.Header.Set("Authorization", "Bearer "+token)
 	}
-	return p.client.Do(request)
+	return upstreamClient.Do(request)
 }
 
 func readBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {

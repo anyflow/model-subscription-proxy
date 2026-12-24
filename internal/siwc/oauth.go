@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	appName         = "model-subscription-proxy"
+	appName         = "home-platform"
 	issuer          = "https://auth.openai.com"
 	resource        = "https://api.openai.com/v1"
 	planScope       = "chatgpt.tokens.use.direct"

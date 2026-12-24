@@ -8,7 +8,8 @@ import (
 	"strings"
 )
 
-const toolNamespace = "kagent"
+// ChatGPT plan inference requires a group for ungrouped function and custom tools.
+const toolNamespace = "client_tools"
 
 func normalizeResponses(body []byte) ([]byte, bool, error) {
 	decoder := json.NewDecoder(bytes.NewReader(body))
@@ -63,7 +64,7 @@ func namespaceTools(request map[string]any) (map[string]string, error) {
 		return nil, errors.New("tools must be an array")
 	}
 	var flat, output []any
-	var kagentGroup map[string]any
+	var group map[string]any
 	for _, raw := range tools {
 		tool, ok := raw.(map[string]any)
 		if !ok {
@@ -82,10 +83,10 @@ func namespaceTools(request map[string]any) (map[string]string, error) {
 				return nil, errors.New("tool namespaces require a name and a nonempty tools array")
 			}
 			if name == toolNamespace {
-				if kagentGroup != nil {
+				if group != nil {
 					return nil, fmt.Errorf("the %q tool namespace can be declared only once", toolNamespace)
 				}
-				kagentGroup = tool
+				group = tool
 			}
 			for _, rawNested := range nested {
 				nestedTool, ok := rawNested.(map[string]any)
@@ -105,12 +106,12 @@ func namespaceTools(request map[string]any) (map[string]string, error) {
 		}
 	}
 	if len(flat) > 0 {
-		if kagentGroup == nil {
+		if group == nil {
 			output = append(output, map[string]any{
-				"type": "namespace", "name": toolNamespace, "description": "Tools supplied by kagent.", "tools": flat,
+				"type": "namespace", "name": toolNamespace, "description": "Tools supplied by the caller.", "tools": flat,
 			})
 		} else {
-			kagentGroup["tools"] = append(kagentGroup["tools"].([]any), flat...)
+			group["tools"] = append(group["tools"].([]any), flat...)
 		}
 	}
 	if len(output) > 0 {

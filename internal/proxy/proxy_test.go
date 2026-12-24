@@ -12,23 +12,26 @@ import (
 )
 
 const toolEvent = "event: response.output_item.done\n" +
-	`data: {"type":"response.output_item.done","item":{"type":"function_call","name":"lookup","namespace":"kagent","call_id":"call_1","id":"fc_1","arguments":"{}"}}` + "\n\n"
+	`data: {"type":"response.output_item.done","item":{"type":"function_call","name":"lookup","namespace":"client_tools","call_id":"call_1","id":"fc_1","arguments":"{}"}}` + "\n\n"
 
 const responseObject = `{"object":"response","id":"resp_1","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done","annotations":[]}]}],"usage":{"input_tokens":5,"output_tokens":2,"total_tokens":7}}`
 
 const terminalEvent = "event: response.completed\n" +
 	`data: {"type":"response.completed","response":` + responseObject + "}\n\n"
 
-func fixture(t *testing.T, upstream http.HandlerFunc) *proxy {
+func fixture(t *testing.T, upstream http.HandlerFunc) (*openAI, http.Handler) {
 	t.Helper()
 	server := httptest.NewServer(upstream)
 	t.Cleanup(server.Close)
-	return &proxy{
-		client:        server.Client(),
-		responsesURL:  server.URL + "/v1/responses",
-		embeddingsURL: server.URL + "/v1/embeddings",
-		accessToken:   func(context.Context) (string, error) { return "oauth-test-token", nil },
+	p := &openAI{
+		responsesURL: server.URL + "/v1/responses",
+		accessToken:  func(context.Context) (string, error) { return "oauth-test-token", nil },
 	}
+	handler, err := New(p, server.URL+"/v1/embeddings")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p, handler
 }
 
 func invoke(handler http.Handler, path, body string) *httptest.ResponseRecorder {
@@ -40,8 +43,21 @@ func invoke(handler http.Handler, path, body string) *httptest.ResponseRecorder 
 	return w
 }
 
+func TestResponsesUsesConfiguredHandler(t *testing.T) {
+	provider := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	handler, err := New(provider, "http://localhost/v1/embeddings")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := invoke(handler, "/v1/responses", "{}"); w.Code != http.StatusNoContent {
+		t.Fatalf("configured handler returned %d", w.Code)
+	}
+}
+
 func TestResponsesToolRoundTrip(t *testing.T) {
-	p := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+	_, handler := fixture(t, func(w http.ResponseWriter, r *http.Request) {
 		if got := r.Header.Get("Authorization"); got != "Bearer oauth-test-token" {
 			t.Errorf("authorization = %q", got)
 		}
@@ -65,7 +81,7 @@ func TestResponsesToolRoundTrip(t *testing.T) {
 		if len(req.Tools) != 1 {
 			t.Errorf("tools = %s", req.Tools)
 		} else {
-			want := `{"description":"Tools supplied by kagent.","name":"kagent","tools":[{"name":"lookup","type":"function"},{"name":"search","type":"custom"}],"type":"namespace"}`
+			want := `{"description":"Tools supplied by the caller.","name":"client_tools","tools":[{"name":"lookup","type":"function"},{"name":"search","type":"custom"}],"type":"namespace"}`
 			if string(req.Tools[0]) != want {
 				t.Errorf("namespace = %s", req.Tools[0])
 			}
@@ -75,7 +91,7 @@ func TestResponsesToolRoundTrip(t *testing.T) {
 				t.Errorf("system message was not translated: %v", req.Input)
 			}
 		} else if len(req.Input) == 2 {
-			if req.Input[0]["namespace"] != "kagent" || req.Input[0]["call_id"] != "call_1" ||
+			if req.Input[0]["namespace"] != "client_tools" || req.Input[0]["call_id"] != "call_1" ||
 				req.Input[1]["call_id"] != "call_1" || req.Input[1]["output"] != "found" {
 				t.Errorf("invalid tool continuation: %v", req.Input)
 			}
@@ -89,7 +105,6 @@ func TestResponsesToolRoundTrip(t *testing.T) {
 		_, _ = io.WriteString(w, terminalEvent)
 	})
 
-	handler := p.handler()
 	const tools = `,"tools":[{"type":"function","name":"lookup"},{"type":"custom","name":"search"}]}`
 	first := invoke(handler, "/v1/responses", `{"model":"example","store":true,"stream":true,"input":[{"type":"message","role":"system","content":"Follow directions"}]`+tools)
 	if first.Code != http.StatusOK || first.Header().Get("Content-Type") != "text/event-stream" || !first.Flushed ||
@@ -114,7 +129,7 @@ func TestResponsesMissingContentType(t *testing.T) {
 		{"explicit wrong type", "application/json", terminalEvent, http.StatusBadGateway},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p := fixture(t, func(w http.ResponseWriter, _ *http.Request) {
+			_, handler := fixture(t, func(w http.ResponseWriter, _ *http.Request) {
 				// Suppress net/http's automatic Content-Type detection.
 				w.Header()["Content-Type"] = nil
 				if tc.contentType != "" {
@@ -124,7 +139,7 @@ func TestResponsesMissingContentType(t *testing.T) {
 			})
 			for _, stream := range []bool{false, true} {
 				req := fmt.Sprintf(`{"model":"example","input":"hello","stream":%t}`, stream)
-				w := invoke(p.handler(), "/v1/responses", req)
+				w := invoke(handler, "/v1/responses", req)
 				if w.Code != tc.wantStatus {
 					t.Fatalf("stream=%t: got status %d, want %d", stream, w.Code, tc.wantStatus)
 				}
@@ -143,7 +158,7 @@ func TestResponsesMissingContentType(t *testing.T) {
 }
 
 func TestResponsesRejectUnsupportedFieldsAndTools(t *testing.T) {
-	p := fixture(t, func(w http.ResponseWriter, _ *http.Request) {
+	_, handler := fixture(t, func(w http.ResponseWriter, _ *http.Request) {
 		t.Error("an unsupported request reached upstream")
 		w.WriteHeader(http.StatusInternalServerError)
 	})
@@ -152,7 +167,7 @@ func TestResponsesRejectUnsupportedFieldsAndTools(t *testing.T) {
 		`"tools":[{"type":"mcp"}]`, `"stream":"true"`,
 	} {
 		t.Run(field, func(t *testing.T) {
-			w := invoke(p.handler(), "/v1/responses", `{"model":"example","input":"hello",`+field+`}`)
+			w := invoke(handler, "/v1/responses", `{"model":"example","input":"hello",`+field+`}`)
 			if w.Code != http.StatusBadRequest {
 				t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
 			}
@@ -161,11 +176,10 @@ func TestResponsesRejectUnsupportedFieldsAndTools(t *testing.T) {
 }
 
 func TestResponsesDetectTruncatedStream(t *testing.T) {
-	p := fixture(t, func(w http.ResponseWriter, _ *http.Request) {
+	_, handler := fixture(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = io.WriteString(w, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n")
 	})
-	handler := p.handler()
 	streaming := invoke(handler, "/v1/responses", `{"model":"example","input":"hello","stream":true}`)
 	if streaming.Code != http.StatusOK || !strings.Contains(streaming.Body.String(), "event: error") {
 		t.Fatalf("truncated stream response = %d %s", streaming.Code, streaming.Body.String())
@@ -177,7 +191,7 @@ func TestResponsesDetectTruncatedStream(t *testing.T) {
 }
 
 func TestResponsesRenewsOnceOnUnauthorized(t *testing.T) {
-	p := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+	p, handler := fixture(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 		_, _ = fmt.Fprint(w, r.Header.Get("Authorization"))
 	})
@@ -193,7 +207,7 @@ func TestResponsesRenewsOnceOnUnauthorized(t *testing.T) {
 		}
 		return nil
 	}
-	w := invoke(p.handler(), "/v1/responses", `{"model":"example","input":"hello"}`)
+	w := invoke(handler, "/v1/responses", `{"model":"example","input":"hello"}`)
 	if w.Code != http.StatusUnauthorized || acquired != 2 || rejected != 1 || strings.Contains(w.Body.String(), "oauth-token") {
 		t.Fatalf("response = %d %s, acquired = %d, rejected = %d", w.Code, w.Body.String(), acquired, rejected)
 	}
@@ -212,7 +226,7 @@ func TestEmbeddingsPreservesOrderAndDimensionsWithoutCredentials(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+	p, handler := fixture(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/embeddings" || r.Header.Get("Authorization") != "" {
 			t.Error("embedding request used the wrong target or carried authorization")
 		}
@@ -226,7 +240,7 @@ func TestEmbeddingsPreservesOrderAndDimensionsWithoutCredentials(t *testing.T) {
 		t.Error("embedding request consulted the ChatGPT token store")
 		return "", nil
 	}
-	w := invoke(p.handler(), "/v1/embeddings", request)
+	w := invoke(handler, "/v1/embeddings", request)
 	if w.Code != http.StatusOK || w.Body.String() != string(output) {
 		t.Fatalf("response = %d %s", w.Code, w.Body.String())
 	}
