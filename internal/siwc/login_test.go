@@ -101,7 +101,7 @@ func TestLoginUsesIssuedClientPKCEAndVerifiedIdentity(t *testing.T) {
 		}
 		if authorize.Path != "/authorize" || params.Get("client_id") != expectedClient || params.Get("code_challenge_method") != "S256" ||
 			params.Get("scope") != scopes || params.Get("resource") != resource || params.Get("response_type") != "code" ||
-			!validHostID(expectedHost) || params.Get("ext_agent_host_id") != expectedHost || params.Has("id_token_hint") || (expectedClient == dynamicClientID && params.Get("agent_name_hint") != appName) ||
+			!validHostID(expectedHost) || params.Get("ext_agent_host_id") != expectedHost || params.Has("id_token_hint") || (expectedClient == dynamicClientID && params.Get("agent_name_hint") != "home-platform") ||
 			(expectedClient != dynamicClientID && params.Has("agent_name_hint")) {
 			return errors.New("incorrect authorization parameters")
 		}
